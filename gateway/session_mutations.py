@@ -429,12 +429,40 @@ async def write_mutation(authority, ref, params, editor_servers, *, principal_id
             if operation == 'compress' and applied and (prepared or {}).get('post_compaction'):
                 from gateway.session_mutation_compress import fire_post_compaction_hook
                 await fire_post_compaction_hook(authority, prepared, result)
+        if applied and operation in {'rename', 'sidebar'} and isinstance(result, dict):
+            payload = params.get('payload')
+            if isinstance(payload, dict) and 'title' in payload:
+                _schedule_manual_title_sync(authority, ref, result)
     if operation == 'delete':
         # After the synchronous projections (no yield before retirement), off the loop: the
         # retired-media owner check is a messages-table pass (exact retries repeat it too).
         from session_retention import collect_retired_media
         await asyncio.to_thread(collect_retired_media, store, store.scope.profile_dir)
     return result
+
+
+def _schedule_manual_title_sync(authority, ref, result) -> None:
+    """Best-effort: a desktop/WebApp manual rename renames the session's Telegram topic via its owner."""
+    if not isinstance(result, dict):
+        return
+    title = result.get('title')
+    if not isinstance(title, str) or not title.strip():
+        return
+    runner = getattr(authority, 'runner', None)
+    schedule = getattr(runner, 'schedule_manual_telegram_topic_title_sync', None)
+    if not callable(schedule):
+        return
+    try:
+        from hermes_constants import profile_name_for_home
+        home = getattr(authority, 'profile_id', None)
+        if not home:
+            return
+        store = authority_persistence(authority)
+        profile_name = profile_name_for_home(str(home)) or 'default'
+        schedule(session_id=str(getattr(ref, 'session_id', '') or ''), profile_name=profile_name, store=store)
+    except Exception:
+        logger.debug('Telegram topic title sync schedule failed for session %s',
+                     getattr(ref, 'session_id', ''), exc_info=True)
 
 
 async def _project_result(authority, ref, live, params, result, editor_servers, *, applied):

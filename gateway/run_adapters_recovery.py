@@ -714,6 +714,15 @@ class GatewaySecondaryReconnectMixin:
             self._disown_secondary_platform(profile_name, platform)
         return final
 
+    def _resume_telegram_title_sync_after_reconnect(self, platform: Platform, adapter) -> None:
+        """Resume pending Telegram topic-title edits after a reconnect installed *adapter*."""
+        if platform is not Platform.TELEGRAM:
+            return
+        resume_title_sync = getattr(self, "resume_telegram_topic_title_sync", None)
+        if callable(resume_title_sync):
+            with _log_suppressed(logging.DEBUG, "Telegram topic title sync resume failed", exc_info=True):
+                resume_title_sync(adapter)
+
     async def _run_secondary_profile_reconnect(
         self, profile_name: str, platform: Platform, predecessor=None,
         first_start: Optional[_DeferredFirstStart] = None,
@@ -750,6 +759,7 @@ class GatewaySecondaryReconnectMixin:
                             self._release_secondary_reconnect_slot(profile_name, platform, current_task)
                             hand_over_held_inbound(predecessor, adapter)
                             self._sync_voice_mode_state_to_adapter(adapter)
+                            self._resume_telegram_title_sync_after_reconnect(platform, adapter)
                             logger.info("✓ %s reconnected (profile: %s)", platform.value, profile_name)
                             await self._redeliver_failed_obligations_for_platform(
                                 platform, profile=profile_name

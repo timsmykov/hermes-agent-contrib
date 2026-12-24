@@ -957,6 +957,11 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             platform.value, exc_info=True,
         ):
             await self._redeliver_failed_obligations_for_platform(platform)
+        if platform is Platform.TELEGRAM:
+            resume_title_sync = getattr(self, "resume_telegram_topic_title_sync", None)
+            if callable(resume_title_sync):
+                with _log_suppressed(logging.DEBUG, "Telegram topic title sync resume failed", exc_info=True):
+                    resume_title_sync(adapter)
         if platform is Platform.RELAY:
             from gateway.relay.obligation_replay import replay_on_relay_replacement
             replay_on_relay_replacement(self, adapter)
@@ -1793,21 +1798,48 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         return bool(getattr(self.config, "multiplex_profiles", False))
 
     async def _handle_gateway_platform_event(self, event: dict, source) -> None:
-        """Authorize and publish one normalized adapter event to plugin hooks."""
+        """Authorize and publish one normalized adapter event to plugin hooks; built-in events also dispatch."""
         # Observer failures must never break the adapter's update loop.
         with _log_suppressed(logging.DEBUG, "gateway_platform_event hook dispatch failed", exc_info=True):
             from hermes_cli.lifecycle import has_hook, invoke_hook
-            if has_hook("gateway_platform_event") and await self._authorize_source_prepared(source):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-                invoke_hook("gateway_platform_event", **event)
+            is_topic_edit = (
+                isinstance(event, dict) and event.get("platform") == "telegram"
+                and event.get("event_type") == "forum_topic_edited"
+            )
+            if not has_hook("gateway_platform_event") and not is_topic_edit:
+                return
+            if not await self._authorize_source_prepared(source):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                return
+            if has_hook("gateway_platform_event"):
+                try:
+                    invoke_hook("gateway_platform_event", **event)
+                except Exception:
+                    logger.debug("gateway_platform_event hook dispatch failed", exc_info=True)
+            if is_topic_edit:
+                with _log_suppressed(logging.DEBUG, "Telegram forum_topic_edited dispatch failed", exc_info=True):
+                    await self._handle_telegram_forum_topic_edited(event, source)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
 
     def _make_profile_platform_event_handler(self, profile_name: str):
-        """Bind platform-event auth and hook dispatch to one multiplex profile."""
+        """Bind platform-event auth and hook dispatch to one multiplex profile (same transport
+        provenance and routed runtime scope as ``_make_profile_message_handler``)."""
         from gateway.profile_scope_prefetch import run_platform_event_in_scope
         from gateway.run import _async_profile_runtime_scope
+        from gateway.session_ingress_context import native_callback, register_transport_home
         profile_home = self._routed_profile_home(profile_name)
+        # An unresolvable named profile has no transport home: the native callback then fails
+        # closed under session authority (``profile_mismatch``) instead of naming a path.
+        transport_home = None if profile_home is UNRESOLVED_PROFILE_HOME else profile_home
+        register_transport_home(self, profile_name, transport_home)
+
         async def _handler(event, source):
-            self._canonicalize(source, transport_profile=profile_name)
-            return await run_platform_event_in_scope(self._async_scope_or_null(_async_profile_runtime_scope, profile_home), profile_home, self._handle_gateway_platform_event, event, source)
+            identity = self._canonicalize(source, transport_profile=profile_name)
+            if transport_home is not None:
+                source._authorization_profile_home = transport_home
+            runtime_home = self._routed_runtime_home(identity, profile_home)
+            with native_callback(self, event, transport_home, profile_name):
+                return await run_platform_event_in_scope(
+                    self._async_scope_or_null(_async_profile_runtime_scope, runtime_home),
+                    runtime_home, self._handle_gateway_platform_event, event, source)
         return _handler
 
     def _make_default_profile_platform_event_handler(self):

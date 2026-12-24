@@ -7,6 +7,7 @@ import — must run without opening the session store, which a malformed schema 
 """
 
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -942,6 +943,13 @@ def _cmd_rename(args, *, persistence=None):
     except ValueError as e:
         print(f"Error: {e}")
         return 1
+    if persistence is not None:
+        try:
+            from gateway.control_socket import notify_session_title_changed
+            notify_session_title_changed(persistence.scope.profile_dir, resolved_session_id)
+        except Exception:
+            logging.getLogger(__name__).debug(
+                "Telegram topic title sync notification failed from sessions rename", exc_info=True)
     print(f"Session '{resolved_session_id}' renamed to: {title}")
 
 

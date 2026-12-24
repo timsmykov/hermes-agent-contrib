@@ -716,6 +716,9 @@ class GatewayTopicThreadsMixin:
             rename_topic = getattr(adapter, "rename_dm_topic", None)
             if rename_topic is not None:
                 await rename_topic(chat_id=str(source.chat_id), thread_id=str(source.thread_id), name=topic_name)
+                with suppress(Exception):
+                    self._note_telegram_topic_programmatic_name(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                        adapter, chat_id=source.chat_id, thread_id=source.thread_id, name=topic_name)
                 return
             bot = getattr(adapter, "_bot", None)
             edit_forum_topic = getattr(bot, "edit_forum_topic", None) or getattr(bot, "editForumTopic", None)
@@ -725,6 +728,9 @@ class GatewayTopicThreadsMixin:
                 await edit_forum_topic(chat_id=int(source.chat_id), message_thread_id=int(source.thread_id), name=topic_name)
             except (TypeError, ValueError):
                 await edit_forum_topic(chat_id=source.chat_id, message_thread_id=source.thread_id, name=topic_name)
+            with suppress(Exception):
+                self._note_telegram_topic_programmatic_name(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                    adapter, chat_id=source.chat_id, thread_id=source.thread_id, name=topic_name)
         except Exception:
             logger.debug("Failed to rename Telegram topic for auto-generated title", exc_info=True)
 

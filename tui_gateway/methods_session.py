@@ -5,6 +5,7 @@ helpers (``_sessions``, ``_ok``, ``_err``, ...) bare; module-level helpers are p
 server.py the same way (tests monkeypatching ``server.X`` still intercept)."""
 
 import contextlib
+import logging
 
 from .method_ctx import HandlerRegistry, bind_module
 from .resume import child_history as _resume_child_history
@@ -1091,31 +1092,12 @@ def _(rid, params: dict) -> dict:
     return _ok(rid, {"deleted": target}) if deleted else _err(rid, 4007, "session not found")
 
 
-def _title_read(session: dict, persistence, key: str) -> str:
-    """``session.title`` without ``title``: read it, applying a queued pending_title if possible."""
-    fallback = session.get("pending_title") or ""
-    try:
-        resolved_title = persistence.sessions.get_title(key) or ""
-        if not fallback:
-            if resolved_title:
-                session["pending_title"] = None
-        elif (persistence.sessions.set_title(key, fallback)
-              or ((_row_of(persistence.sessions.get(key)) or {}).get("title") or "").strip() == fallback):
-            session["pending_title"] = None
-            resolved_title = fallback
-        elif not resolved_title:
-            resolved_title = fallback
-    except Exception:
-        resolved_title = fallback
-    return resolved_title
-
-
 @method("session.title")
 @_with_db(5007, session_scoped=True)
 def _(rid, params: dict, session: dict, persistence) -> dict:
     key = session["session_key"]
     if "title" not in params:
-        result = {"title": _title_read(session, persistence, key), "session_key": key}
+        result = {"title": _title_read(session, persistence, key), "session_key": key}  # ty: ignore[unresolved-reference]  # bound by method_ctx
     elif not (title := (params.get("title", "") or "").strip()):
         return _err(rid, 4021, "title required")
     else:
@@ -1136,6 +1118,12 @@ def _(rid, params: dict, session: dict, persistence) -> dict:
             return _err(rid, 4022, str(e))
         except Exception as e:
             return _err(rid, 5007, str(e))
+        try:
+            from gateway.control_socket import notify_session_title_changed_for_persistence
+            notify_session_title_changed_for_persistence(persistence, key)
+        except Exception:
+            logging.getLogger(__name__).debug(
+                "Telegram topic title sync notification failed from TUI session.title", exc_info=True)
         session["pending_title"] = value if pending else None
         result = {"pending": pending, "title": value}
     _emit_session_info_for_session(params.get("session_id", ""), session)
@@ -2200,3 +2188,5 @@ def register(server) -> None:
     methods_session_seed.register(server)
     from . import methods_session_interrupt
     methods_session_interrupt.register(server)
+    from . import methods_session_title
+    methods_session_title.register(server)

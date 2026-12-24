@@ -978,7 +978,7 @@ Only authorized users (allowlist via `TELEGRAM_ALLOWED_USERS` / platform auth co
 |---|---|---|
 | Who activates it | Operator, in `config.yaml` | End user, by sending `/topic` |
 | Topic list | Fixed set declared in config | User creates/deletes topics freely |
-| Topic names | Chosen by operator | Chosen by user; auto-renamed to match Hermes session title |
+| Topic names | Chosen by operator | Chosen by user; auto-renamed to match Hermes session title, with optional two-way manual sync |
 | Root DM behavior | Normal chat (lobby if `ignore_root_dm: true`) | Becomes a system lobby (non-command messages are rejected) |
 | Primary use case | Permanent workspaces with optional skill binding | Ad-hoc parallel sessions |
 | Persistence | `extra.dm_topics` in config | `telegram_dm_topic_mode` + `telegram_dm_topic_bindings` SQLite tables |
@@ -1050,6 +1050,30 @@ gateway:
 ```
 
 When this flag is on, Hermes still generates an internal session title (used by `hermes sessions`, the TUI, etc.) but never edits the Telegram topic name. Useful when you organise topics by hand under BotFather Threaded Mode and don't want every first reply to overwrite the title.
+
+### Manual topic-title sync (opt-in)
+
+Auto-rename only flows one way (Hermes title → topic name). To also let a manual topic rename in Telegram update the session title, and let a manual session rename in Desktop, the WebApp, `/title`, or `hermes sessions rename` update the Telegram topic, opt in per bot:
+
+```yaml
+gateway:
+  platforms:
+    telegram:
+      extra:
+        topic_title_sync: true   # default: false
+```
+
+The top-level `telegram.extra.topic_title_sync` key (and `telegram.topic_title_sync` in legacy config) works too. With the flag off, nothing changes from the behaviour above.
+
+When it is on:
+
+- **Telegram → Hermes:** editing the name of an active topic updates the bound session's title (user provenance, so auto-titling never overwrites it). Both DM topics in `/topic` mode and forum supergroup topics are supported. Group edits use the same sender authorization as normal commands; unauthorized users are ignored.
+- **Hermes → Telegram:** a manual rename from Desktop, the WebApp, `/title`, `hermes sessions rename`, or a classic CLI `/title` calls `editForumTopic` through the gateway that owns the bot. Cross-process renames reach that gateway over its local control socket; the request carries only the session id and profile home, never a bot token.
+- Only sessions **actively and unambiguously bound** to a topic are synced: a topic binding must exist (DM topics) and the live route must still name that session. Archived sessions, sessions bound to another profile, and routes that were switched away are ignored.
+- A topic rename that only changes the icon is ignored. Names are sanitized and must fit the session-title limit (100 characters); over-long or duplicate names are ignored without overwriting either the stored title or another session's title.
+- Echoes are suppressed: Hermes remembers the names it recently wrote with `editForumTopic`, and the resulting Telegram service edit is not treated as a new user edit, so the two directions cannot loop.
+- The latest confirmed title wins. Renames are serialized per topic; before each attempt Hermes re-reads the current user title and abandons the attempt if the binding, route, or session changed. Transient Telegram errors get a small bounded retry, and after a bot reconnect pending renames are retried only after re-checking the current title — there is no polling loop.
+- The existing `disable_topic_auto_rename` kill switch still controls the automatic (LLM-generated) rename only; it does not disable this manual sync.
 
 ### `/new` inside a topic
 

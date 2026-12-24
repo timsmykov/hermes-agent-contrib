@@ -672,6 +672,125 @@ def query_gateway_control_checked(
     return result, reached
 
 
+def _same_socket_home(left: Any, right: Any) -> bool:
+    try:
+        return (os.path.normcase(str(Path(left).expanduser().resolve()))
+                == os.path.normcase(str(Path(right).expanduser().resolve())))
+    except (OSError, TypeError, ValueError):
+        return str(left or "").strip() == str(right or "").strip()
+
+
+def _gateway_identity_serves_home(identity: Any, home: Path) -> bool:
+    """Whether a control ``identify`` answer proves that gateway serves *home* (never a foreign profile)."""
+    if not isinstance(identity, dict):
+        return False
+    served = identity.get("served_profiles")
+    if isinstance(served, list) and served:
+        from hermes_cli.profiles import normalize_profile_name
+        from hermes_constants import profile_name_for_home
+        wanted_name = normalize_profile_name(profile_name_for_home(home) or "default")
+        for entry in served:
+            if isinstance(entry, dict):
+                entry_home = entry.get("home") or entry.get("profile_id")
+                if isinstance(entry_home, str) and entry_home.strip() and _same_socket_home(entry_home, home):
+                    return True
+            elif isinstance(entry, str) and entry.strip():
+                if _same_socket_home(entry, home) or normalize_profile_name(entry) == wanted_name:
+                    return True
+        return False
+    # A standalone gateway publishes no roster: only its own home is served.
+    own_home = identity.get("hermes_home")
+    return isinstance(own_home, str) and bool(own_home.strip()) and _same_socket_home(own_home, home)
+
+
+def _title_sync_gateway_candidates(home: Path) -> list[Path]:
+    """Control homes that may own the gateway serving *home*: the profile's own, a multiplexer
+    root above it, or the live host gateway recorded for this tenant."""
+    candidates: list[Path] = []
+
+    def add(candidate: Any) -> None:
+        if not candidate:
+            return
+        try:
+            path = Path(candidate).expanduser()
+        except (TypeError, ValueError):
+            return
+        if all(not _same_socket_home(path, seen) for seen in candidates):
+            candidates.append(path)
+
+    add(home)
+    try:
+        from hermes_cli.gateway_runtime_multiplex import multiplexer_root_for
+        add(multiplexer_root_for(home))
+    except Exception:
+        logger.debug("Title sync multiplexer root lookup failed for %s", home, exc_info=True)
+    try:
+        from gateway.host_attach import host_gateway_serving, launched_by_other_tenant
+        from hermes_constants import profile_name_for_home
+        host = host_gateway_serving(profile_name_for_home(home) or "default")
+        host_home = getattr(host, "home", None)
+        if host_home and not launched_by_other_tenant(host_home, home):
+            add(host_home)
+    except Exception:
+        logger.debug("Title sync host-gateway lookup failed for %s", home, exc_info=True)
+    return candidates
+
+
+def _verified_title_sync_control_home(home: Path, *, timeout: float) -> Optional[Path]:
+    """Control-socket home of the gateway that verifiably serves *home*: the profile's own
+    gateway, or the multiplexer root for a named profile it serves. None when no verified owner."""
+    try:
+        from hermes_cli.gateway_runtime import discover_gateway_endpoint
+        discovery = discover_gateway_endpoint(home, timeout=timeout)
+    except Exception:
+        logger.debug("Title sync gateway discovery failed for %s", home, exc_info=True)
+        discovery = None
+    endpoint = getattr(discovery, "endpoint", None) if discovery is not None else None
+    if endpoint is not None:
+        control = getattr(endpoint, "control_home", None) or getattr(endpoint, "profile_id", None)
+        if isinstance(control, str) and control.strip():
+            return Path(control)
+    for candidate in _title_sync_gateway_candidates(home):
+        identity = query_gateway_control(candidate, "identify", timeout=timeout)
+        if _gateway_identity_serves_home(identity, home):
+            return candidate
+    return None
+
+
+def notify_session_title_changed(home: Path, session_id: str, *, timeout: float = 1.5) -> bool:
+    """Ask the gateway serving *home* to sync a manual session title to its Telegram topic.
+
+    Discovers the gateway owner first (a named profile's gateway may be the default multiplexer's
+    socket in another home) and verifies the owner's ``identify`` names *home* as served, so a
+    foreign profile's gateway is never asked and the receiving process selects *home*'s own
+    persistence from the ``home`` parameter. Best-effort and non-blocking on the gateway side:
+    the verb schedules the outbound rename and answers ``{"accepted": true|false}``. Returns False
+    when no verified gateway accepts it.
+    """
+    try:
+        home_path = Path(home).expanduser().resolve()
+    except (OSError, ValueError):
+        return False
+    if not isinstance(session_id, str) or not session_id.strip():
+        return False
+    control_home = _verified_title_sync_control_home(home_path, timeout=timeout)
+    if control_home is None:
+        return False
+    result = query_gateway_control(
+        control_home, "sync-session-title",
+        params={"session_id": session_id.strip(), "home": str(home_path)}, timeout=timeout)
+    return isinstance(result, dict) and result.get("accepted") is True
+
+
+def notify_session_title_changed_for_persistence(persistence: Any, session_id: Any) -> bool:
+    """Best-effort title-sync notification for the profile owning *persistence*."""
+    home = getattr(getattr(persistence, "scope", None), "profile_dir", None)
+    if home is None:
+        from hermes_constants import get_hermes_home
+        home = get_hermes_home()
+    return notify_session_title_changed(home, str(session_id))
+
+
 def query_gateway_control(home: Path, verb: str, *, params: Optional[dict[str, Any]] = None,
                           timeout: float = _DEFAULT_CLIENT_TIMEOUT) -> Optional[dict[str, Any]]:
     """Ask the gateway serving ``home`` a control verb; returns its ``result`` payload. Any failure (no/stale

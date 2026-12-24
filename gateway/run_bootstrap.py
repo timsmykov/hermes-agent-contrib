@@ -483,11 +483,39 @@ async def _start_gateway_start_control_socket(runner):
                 result = {"pending": True, "served_profiles": runner.served_profile_names()}
             return {"multiplex": bool(getattr(runner.config, "multiplex_profiles", False)), **result}
 
+        def _sync_session_title_handler(params: dict) -> dict:
+            """A manual rename in another local process: schedule its Telegram topic rename here."""
+            if not isinstance(params, dict):
+                return {"accepted": False, "reason": "invalid_params"}
+            session_id, home = params.get("session_id"), params.get("home")
+            if (not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 256
+                    or not isinstance(home, str) or not home or len(home) > 4096):
+                return {"accepted": False, "reason": "invalid_params"}
+            box: list[bool] = []
+            done = threading.Event()
+
+            def _request() -> None:
+                try:
+                    box.append(bool(runner.schedule_manual_telegram_topic_title_sync_for_home(
+                        session_id.strip(), home)))
+                except Exception:
+                    logging.getLogger(__name__).debug(
+                        "Control-socket sync-session-title request failed", exc_info=True)
+                    box.append(False)
+                finally:
+                    done.set()
+
+            _main_loop.call_soon_threadsafe(_request)
+            if not done.wait(timeout=2.0):
+                return {"accepted": False, "reason": "pending"}
+            return {"accepted": bool(box and box[0])}
+
         _control_server = GatewayControlServer(
             verb_handlers={"pause-for-update": _pause_for_update_handler,
                            "cancel-update-pause": _cancel_update_pause_handler,
                            "identify": _identify_runtime,
                            "rescan-profiles": _rescan_profiles_handler,
+                           "sync-session-title": _sync_session_title_handler,
                            "migrate-profile-identity": migrate_profile_identity_verb(runner),
                            "unserve-profile": unserve_profile_verb(runner),
                            "serve-profile": serve_profile_verb(runner),

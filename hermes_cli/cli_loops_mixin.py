@@ -266,6 +266,13 @@ class CLILoopsMixin:
             try:
                 if self._session_db.set_session_title(title_id, new_title):
                     self._status_bar_title_checked_at = 0.0
+                    try:
+                        from hermes_constants import get_hermes_home
+                        from gateway.control_socket import notify_session_title_changed
+                        notify_session_title_changed(get_hermes_home(), title_id)
+                    except Exception:
+                        logging.getLogger(__name__).debug(
+                            "Telegram topic title sync notification failed from CLI /title", exc_info=True)
                     _cprint(f"  {t('cli.title.set', title=new_title)}")
                 else:
                     _cprint(f"  {t('gateway.shared.session_not_found')}")

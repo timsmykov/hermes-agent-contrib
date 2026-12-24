@@ -1225,11 +1225,27 @@ class GatewaySessionCommandsMixin:
                 return t("gateway.title.not_found")
         except ValueError as e:
             return t("gateway.shared.warn_passthrough", error=e)
-        # Mirror the title onto the Telegram forum topic name (auto titles already do this).
+        # Mirror the title onto the Telegram topic name. The opt-in manual sync goes through the
+        # session's active topic binding (works for Desktop/WebApp and group topics too); the
+        # legacy source-lane path stays for flags-off installs.
+        sync_enabled = False
         try:
-            await asyncio.to_thread(self._schedule_telegram_topic_title_rename, source, session_id, sanitized)
+            adapter = self._delivery_adapter_for(source)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            sync_enabled = adapter is not None and self._telegram_title_sync_enabled_for_adapter(adapter)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         except Exception:
-            logger.debug("Failed to rename Telegram topic from /title", exc_info=True)
+            logger.debug("Telegram title sync adapter lookup failed for /title", exc_info=True)
+            sync_enabled = False
+        if sync_enabled:
+            try:
+                self.schedule_manual_telegram_topic_title_sync(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                    session_id=session_id, profile_name=self._telegram_topic_profile_name(source), store=store)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            except Exception:
+                logger.debug("Failed to schedule Telegram topic title sync from /title", exc_info=True)
+        else:
+            try:
+                await asyncio.to_thread(self._schedule_telegram_topic_title_rename, source, session_id, sanitized)
+            except Exception:
+                logger.debug("Failed to rename Telegram topic from /title", exc_info=True)
         return t("gateway.title.set_to", title=sanitized)
 
     # -------------------------------------------------------------- /resume

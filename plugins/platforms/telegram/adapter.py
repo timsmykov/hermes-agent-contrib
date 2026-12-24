@@ -409,6 +409,11 @@ class _PollingStallError(RuntimeError):
     """
 
 
+# Platform events the gateway itself consumes (not only observer hooks): they must be normalized
+# and dispatched even when no plugin registered ``gateway_platform_event``.
+_BUILTIN_PLATFORM_EVENTS = frozenset({"forum_topic_edited"})
+
+
 class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramReplacementMixin, TelegramTopicRoutingMixin, TelegramPendingProbeMixin, TelegramMediaFloodMixin, TelegramSendPathRecoveryMixin, TelegramVaultCodeMixin, TelegramFloodCooldownMixin, BasePlatformAdapter):
     """Telegram bot adapter: users/groups, MarkdownV2 replies, forum topics, media."""
 
@@ -2404,6 +2409,43 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         await self._bot.edit_forum_topic(chat_id=chat_id_arg, message_thread_id=int(thread_id), name=name)
         logger.info("[%s] Renamed DM topic in chat %s thread_id=%s -> '%s'", self.name, chat_id, thread_id, name)
 
+    async def rename_forum_topic(self, chat_id: Any, thread_id: Any, name: str) -> None:
+        """Edit a forum/DM topic name through the owning bot; raises so callers can retry."""
+        if not self._bot:
+            raise RuntimeError("telegram adapter not connected")
+        try:
+            chat_id_arg = int(chat_id)
+        except (TypeError, ValueError):
+            chat_id_arg = chat_id
+        try:
+            thread_id_arg = int(thread_id)
+        except (TypeError, ValueError):
+            thread_id_arg = thread_id
+        await self._bot.edit_forum_topic(chat_id=chat_id_arg, message_thread_id=thread_id_arg, name=name)
+        logger.debug("[%s] Renamed forum topic in chat %s thread_id=%s", self.name, chat_id, thread_id)
+
+    def topic_title_edit_allowed(self, chat_id: Any, thread_id: Optional[str], *,
+                                 chat_type: Optional[str] = None) -> bool:
+        """Adapter-side gates for a manual topic rename.
+
+        Group chats keep the configured chat/topic filters (``allowed_chats``, ``allowed_topics``,
+        ``ignored_threads``). DM topics are never filtered by those group-scoped gates: their
+        user authorization and active topic binding are enforced by the gateway boundary and the
+        title-sync resolver, so a DM topic the user owns is not dropped for lacking a group allow.
+        """
+        refresh_telegram_gates(self)
+        chat_id_str = str(chat_id or "").strip()
+        if not chat_id_str:
+            return False
+        kind = str(chat_type or "").strip().lower()
+        is_dm = kind == "dm" if kind else private_chat(chat_id_str)
+        if is_dm:
+            return True
+        allowed_chats = self._telegram_allowed_chats()
+        if allowed_chats and chat_id_str not in allowed_chats:
+            return False
+        return self._topic_gates_pass(thread_id, warn_non_numeric=False) is not False
+
     def _persist_dm_topic_thread_id(self, chat_id: int, topic_name: str, thread_id: int, replace_existing: bool = False) -> None:
         """Save a newly created thread_id back into config.yaml so it survives restarts."""
         try:
@@ -2579,14 +2621,15 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             return
         try:
             from hermes_cli.lifecycle import has_hook
-            if not has_hook("gateway_platform_event"):
-                return
             event = self._normalize_platform_event(update)
+            if event is None:
+                return
+            builtin = event.get("event_type") in _BUILTIN_PLATFORM_EVENTS
+            if not builtin and not has_hook("gateway_platform_event"):
+                return
         except Exception:
             self._fail_update_preparation()
             logger.debug("[%s] gateway_platform_event normalize error", self.name, exc_info=True)
-            return
-        if event is None:
             return
         # The gateway-owned boundary runs the full profile-scoped auth chain before plugin dispatch.
         try:
@@ -2610,7 +2653,40 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             if not source.user_id or not source.chat_id:
                 raise ValueError("gateway_platform_event message_edited requires editor and chat identities")
             return source
+        message = getattr(update, "message", None)
+        if message is not None and getattr(message, "forum_topic_edited", None) is not None:
+            return self._source_for_forum_topic_edited_auth(message)
         raise ValueError("gateway_platform_event source extraction has no extractor for this update type")
+
+    def _source_for_forum_topic_edited_auth(self, message):
+        """SessionSource for a ``forum_topic_edited`` service message's actor and topic; fails closed."""
+        chat = getattr(message, "chat", None)
+        chat_id = str(getattr(chat, "id", "") or "").strip() if chat is not None else ""
+        if not chat_id:
+            raise ValueError("gateway_platform_event forum_topic_edited requires a chat identity")
+        thread_raw = getattr(message, "message_thread_id", None)
+        if not self._is_id_like(thread_raw) or not str(thread_raw).strip():
+            raise ValueError("gateway_platform_event forum_topic_edited requires a topic thread identity")
+        is_forum = getattr(chat, "is_forum", False) is True
+        chat_type = self._normalize_chat_type(self._chat_type_str(chat), is_forum=is_forum)
+        if chat_type not in {"dm", "forum"}:
+            raise ValueError("gateway_platform_event forum_topic_edited requires a DM topic or forum chat")
+        user = getattr(message, "from_user", None)
+        user_id = str(getattr(user, "id", "") or "").strip() if user is not None else ""
+        is_bot = bool(getattr(user, "is_bot", False)) if user is not None else False
+        if is_bot:
+            bot = getattr(self, "_bot", None)
+            bot_id = str(getattr(bot, "id", "") or "").strip() if bot is not None else ""
+            if not user_id or user_id == bot_id:
+                raise ValueError("gateway_platform_event forum_topic_edited ignores the bot's own edit")
+        if not user_id:
+            if chat_type != "dm":
+                raise ValueError("gateway_platform_event forum_topic_edited requires an editor identity")
+            user_id = chat_id  # private chat id is the user id
+        user_name = str(getattr(user, "username", "") or getattr(user, "full_name", "") or "").strip() or None
+        return self.build_source(
+            chat_id=chat_id, chat_type=chat_type, user_id=user_id, user_name=user_name,
+            thread_id=str(thread_raw).strip(), is_bot=is_bot)
 
     def _normalize_platform_event(self, update) -> Optional[dict[str, Any]]:
         """Map a PTB update to a ``{platform, event_type, payload}`` envelope (hooks.md contracts), or
@@ -2619,7 +2695,32 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             return self._normalize_reaction_event(update)
         if getattr(update, "edited_message", None) is not None:
             return self._normalize_message_edited_event(update)
+        message = getattr(update, "message", None)
+        if message is not None and getattr(message, "forum_topic_edited", None) is not None:
+            return self._normalize_forum_topic_edited_event(message)
         return None
+
+    def _normalize_forum_topic_edited_event(self, message) -> Optional[dict[str, Any]]:
+        """``forum_topic_edited`` service message → ``forum_topic_edited`` event (name edits only).
+
+        Icon-only edits (``name`` absent) normalize to None: this feature syncs names, never icons.
+        """
+        edited = getattr(message, "forum_topic_edited", None)
+        if edited is None:
+            return None
+        name = getattr(edited, "name", None)
+        if not isinstance(name, str) or not name.strip():
+            return None
+        chat = getattr(message, "chat", None)
+        chat_id = getattr(chat, "id", None) if chat is not None else None
+        thread_raw = getattr(message, "message_thread_id", None)
+        if not self._is_id_like(chat_id) or not self._is_id_like(thread_raw):
+            return None
+        return {
+            "platform": "telegram",
+            "event_type": "forum_topic_edited",
+            "payload": {"chat_id": str(chat_id)[:128], "thread_id": str(thread_raw)[:128], "name": name[:256]},
+        }
 
     @staticmethod
     def _is_id_like(value: Any) -> bool:
@@ -6594,7 +6695,7 @@ def _apply_yaml_config(yaml_cfg: dict, telegram_cfg: dict) -> dict | None:
             extras.setdefault(key, value)
         _set_env(env, value)
 
-    for _topic_key in ("disable_topic_auto_rename", "dm_topic_auto_transfer"):
+    for _topic_key in ("disable_topic_auto_rename", "dm_topic_auto_transfer", "topic_title_sync"):
         if _topic_key in telegram_cfg:
             extras.setdefault(_topic_key, telegram_cfg[_topic_key])
     _effective_rm = telegram_cfg.get("require_mention", yaml_cfg.get("require_mention"))

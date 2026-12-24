@@ -1562,8 +1562,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "channel_prompts": {},
         "allowed_chats": "",  # if set, ONLY respond in these group/supergroup chat IDs
         "extra": {
-            # Bot API 10.1 native rich messages (tables/task lists/math). Off = legacy MarkdownV2,
-            # since rich messages are hard to copy as plain text.
+            # Bot API 10.1 native rich messages (tables/task lists/math). Off = legacy MarkdownV2, since rich messages are hard to copy as plain text.
             "rich_messages": False,
             # rich_drafts (experimental): rich DM previews; off: Desktop/macOS overlays draft frames.
             "rich_drafts": False, "plain_drafts": False,  # plain: raw previews that only grow
@@ -1571,6 +1570,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             # set True on an unaffected client to get native rich tables for CJK.
             "allow_cjk_rich_messages": False,
             "dm_topic_auto_transfer": False,  # /topic mode: root-DM message opens a fresh topic
+            "topic_title_sync": False,  # opt-in: manual topic renames <-> session titles (both ways)
         },
     },
 
