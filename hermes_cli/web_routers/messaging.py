@@ -1010,18 +1010,22 @@ async def get_messaging_platforms(profile: Optional[str] = None):
         # credentials/state, not the root install's. load_env() honors the HERMES_HOME contextvar override;
         # the gateway status readers do NOT (they resolve process-level paths), so the profile directory is
         # passed explicitly for those (#71211).
-        with _profile_scope(profile) as scoped_dir:
-            # Taken before the list is built: a move while it builds shows up as a changed signature on
-            # the page's next poll instead of being lost.
-            signature = platform_list_signature(get_hermes_home())
-            return {
-                "signature": signature,
-                "env_path": str(get_env_path()),
-                "gateway_start_command": " ".join(["hermes", *_gateway_subcommand(profile, "start")]),
-                "platforms": _platform_payloads(scoped_dir, _messaging_platform_catalog()),
-                # Catalog platforms this profile can add: picking one installs it (POST below).
-                "available": [row.to_dict() for row in available_catalog_platforms()],
-            }
+        from hermes_cli.web_server_profiles import _SKILLS_PROFILE_LOCK
+
+        with _config_profile_scope(profile) as scoped_dir:
+            with _SKILLS_PROFILE_LOCK:
+                # Sample before building the list so the next poll catches concurrent changes.
+                signature = platform_list_signature(get_hermes_home())
+                result = {
+                    "signature": signature,
+                    "env_path": str(get_env_path()),
+                    "gateway_start_command": " ".join(["hermes", *_gateway_subcommand(profile, "start")]),
+                    "platforms": _platform_payloads(scoped_dir, _messaging_platform_catalog()),
+                }
+            # Catalog discovery can fetch and parse manifests. Keep the selected home and
+            # secret scope, but let unrelated profile requests proceed during that work.
+            result["available"] = [row.to_dict() for row in available_catalog_platforms()]
+            return result
 
     return await asyncio.to_thread(_run)
 

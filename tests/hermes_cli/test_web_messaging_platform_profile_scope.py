@@ -121,3 +121,39 @@ def test_a_platform_installed_only_in_the_target_profile_is_editable_there(clien
     assert resp.status_code == 404 and "Unknown messaging platform" in resp.text
     assert client.post("/api/messaging/platforms/workchat/test").status_code == 404
     assert "WORKCHAT_TOKEN" not in (root / ".env").read_text(encoding="utf-8")
+
+
+def test_slow_catalog_does_not_block_other_profiles(client, homes, monkeypatch):
+    """A catalog fetch must keep the selected home without holding the global config lock."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from hermes_cli import web_server_profiles
+    from hermes_cli.web_routers import messaging
+    from hermes_constants import get_hermes_home
+
+    _, work = homes
+    entered = threading.Event()
+    finish = threading.Event()
+
+    def slow_catalog():
+        assert get_hermes_home() == work
+        entered.set()
+        assert finish.wait(10)
+        return []
+
+    monkeypatch.setattr(messaging, "available_catalog_platforms", slow_catalog)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        request = pool.submit(client.get, "/api/messaging/platforms?profile=work")
+        try:
+            assert entered.wait(10)
+            lock = web_server_profiles._SKILLS_PROFILE_LOCK
+            acquired = lock.acquire(blocking=False)
+            if acquired:
+                lock.release()
+        finally:
+            finish.set()
+        response = request.result()
+    assert response.status_code == 200
+    assert response.json()["available"] == []
+    assert acquired, "catalog fetch held the shared profile lock"
